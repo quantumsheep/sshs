@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::BufRead;
 use std::io::BufReader;
 use std::path::Path;
+use std::path::PathBuf;
 use std::str::FromStr;
 
 use super::host::Entry;
@@ -10,7 +11,7 @@ use super::parser_error::InvalidIncludeError;
 use super::parser_error::InvalidIncludeErrorDetails;
 use super::parser_error::ParseError;
 use super::parser_error::UnknownEntryError;
-use super::{EntryType, Host};
+use super::{EntryType, Host, SourceSpan};
 
 const MAX_INCLUDE_DEPTH: usize = 16;
 
@@ -48,23 +49,25 @@ impl Parser {
             shellexpand::tilde("~/.ssh").to_string()
         };
 
-        let mut reader = BufReader::new(File::open(path)?);
-        self.parse_with_base(&mut reader, &include_base)
+        let file = path.as_ref().to_path_buf();
+        let mut reader = BufReader::new(File::open(&file)?);
+        self.parse_with_base(&mut reader, Some(&file), &include_base)
     }
 
     /// # Errors
     ///
     /// Will return `Err` if the SSH configuration cannot be parsed.
     pub fn parse(&self, reader: &mut impl BufRead) -> Result<Vec<Host>, ParseError> {
-        self.parse_with_base(reader, &shellexpand::tilde("~/.ssh"))
+        self.parse_with_base(reader, None, &shellexpand::tilde("~/.ssh"))
     }
 
     fn parse_with_base(
         &self,
         reader: &mut impl BufRead,
+        file: Option<&PathBuf>,
         include_base: &str,
     ) -> Result<Vec<Host>, ParseError> {
-        let (global_host, mut hosts) = self.parse_raw(reader, 0, include_base)?;
+        let (global_host, mut hosts) = self.parse_raw(reader, file, 0, include_base)?;
 
         if !global_host.is_empty() {
             for host in &mut hosts {
@@ -78,15 +81,23 @@ impl Parser {
     fn parse_raw(
         &self,
         reader: &mut impl BufRead,
+        file: Option<&PathBuf>,
         depth: usize,
         include_base: &str,
     ) -> Result<(Host, Vec<Host>), ParseError> {
         let mut parent_host = Host::new(Vec::new());
-        let mut hosts = Vec::new();
+        let mut hosts: Vec<Host> = Vec::new();
         let mut in_match_block = false;
 
+        // Index in `hosts` of the `Host` block of this file that is being
+        // read, to extend its source span. Included hosts are pushed after
+        // it, so the index stays valid.
+        let mut current_block: Option<usize> = None;
+
+        let mut line_number = 0;
         let mut buf = String::new();
         while reader.read_line(&mut buf)? > 0 {
+            line_number += 1;
             let line = strip_comment(&buf).trim().to_string();
             buf.clear();
 
@@ -95,6 +106,13 @@ impl Parser {
             }
 
             let entry = parse_line(&line)?;
+
+            let starts_block = matches!(entry.0, EntryType::Host | EntryType::Match);
+            if !starts_block {
+                if let Some(span) = current_block.and_then(|i| hosts[i].source_mut()) {
+                    span.end = line_number;
+                }
+            }
 
             match entry.0 {
                 EntryType::Unknown(_) => {
@@ -110,12 +128,20 @@ impl Parser {
                     in_match_block = false;
 
                     let patterns = parse_patterns(&entry.1);
-                    hosts.push(Host::new(patterns));
+                    let mut host = Host::new(patterns);
+                    host.set_source(file.map(|file| SourceSpan {
+                        file: file.clone(),
+                        start: line_number,
+                        end: line_number,
+                    }));
+                    hosts.push(host);
+                    current_block = Some(hosts.len() - 1);
 
                     continue;
                 }
                 EntryType::Match => {
                     in_match_block = true;
+                    current_block = None;
                     continue;
                 }
                 EntryType::Include => {
@@ -123,47 +149,9 @@ impl Parser {
                         continue;
                     }
 
-                    if depth >= MAX_INCLUDE_DEPTH {
-                        return Err(InvalidIncludeError {
-                            line,
-                            details: InvalidIncludeErrorDetails::MaxDepthExceeded,
-                        }
-                        .into());
-                    }
-
-                    let mut include_path = shellexpand::tilde(&entry.1).to_string();
-
-                    if !include_path.starts_with('/') {
-                        include_path = format!("{include_base}/{include_path}");
-                    }
-
-                    let paths = match glob(&include_path) {
-                        Ok(paths) => paths,
-                        Err(e) => {
-                            return Err(InvalidIncludeError {
-                                line,
-                                details: InvalidIncludeErrorDetails::Pattern(e),
-                            }
-                            .into())
-                        }
-                    };
-
-                    for path in paths {
-                        let path = match path {
-                            Ok(path) => path,
-                            Err(e) => {
-                                return Err(InvalidIncludeError {
-                                    line,
-                                    details: InvalidIncludeErrorDetails::Glob(e),
-                                }
-                                .into())
-                            }
-                        };
-
-                        let mut file = BufReader::new(File::open(path)?);
-                        let (included_parent_host, included_hosts) =
-                            self.parse_raw(&mut file, depth + 1, include_base)?;
-
+                    for (included_parent_host, included_hosts) in
+                        self.parse_include(&line, &entry.1, depth, include_base)?
+                    {
                         if hosts.is_empty() {
                             parent_host.extend_entries(&included_parent_host);
                         } else {
@@ -193,6 +181,61 @@ impl Parser {
         }
 
         Ok((parent_host, hosts))
+    }
+
+    /// Parses the files an `Include` line names, each as `parse_raw` does.
+    fn parse_include(
+        &self,
+        line: &str,
+        value: &str,
+        depth: usize,
+        include_base: &str,
+    ) -> Result<Vec<(Host, Vec<Host>)>, ParseError> {
+        let line = line.to_string();
+
+        if depth >= MAX_INCLUDE_DEPTH {
+            return Err(InvalidIncludeError {
+                line,
+                details: InvalidIncludeErrorDetails::MaxDepthExceeded,
+            }
+            .into());
+        }
+
+        let mut include_path = shellexpand::tilde(value).to_string();
+
+        if !include_path.starts_with('/') {
+            include_path = format!("{include_base}/{include_path}");
+        }
+
+        let paths = match glob(&include_path) {
+            Ok(paths) => paths,
+            Err(e) => {
+                return Err(InvalidIncludeError {
+                    line,
+                    details: InvalidIncludeErrorDetails::Pattern(e),
+                }
+                .into())
+            }
+        };
+
+        let mut included = Vec::new();
+        for path in paths {
+            let path = match path {
+                Ok(path) => path,
+                Err(e) => {
+                    return Err(InvalidIncludeError {
+                        line,
+                        details: InvalidIncludeErrorDetails::Glob(e),
+                    }
+                    .into())
+                }
+            };
+
+            let mut reader = BufReader::new(File::open(&path)?);
+            included.push(self.parse_raw(&mut reader, Some(&path), depth + 1, include_base)?);
+        }
+
+        Ok(included)
     }
 }
 
@@ -283,6 +326,72 @@ fn parse_patterns(entry_value: &str) -> Vec<String> {
 mod tests {
     use super::*;
     use crate::test_support::testdata;
+
+    fn write_temp(name: &str, content: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("sshs_{}_{name}", std::process::id()));
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+
+    #[test]
+    fn test_source_spans_cover_host_blocks() {
+        let path = write_temp(
+            "spans.conf",
+            concat!(
+                "# global\nUser root\n\n",
+                "Host a\n  Port 1\n\n  # note\n  User x\n\n",
+                "# about b\nHost b c\n  Port 2\n",
+                "Match host b\n  User y\n",
+                "Host d\n",
+            ),
+        );
+        let hosts = Parser::new().parse_file(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let spans: Vec<_> = hosts
+            .iter()
+            .map(|h| {
+                let span = h.source().unwrap();
+                assert_eq!(span.file, path);
+                (span.start, span.end)
+            })
+            .collect();
+
+        // Trailing comments and Match blocks are not part of the previous block.
+        assert_eq!(spans, vec![(4, 8), (11, 12), (15, 15)]);
+    }
+
+    #[test]
+    fn test_source_spans_of_included_hosts_point_at_included_file() {
+        let included = write_temp("spans_included.conf", "Host inc\n  Port 1\n");
+        let main = write_temp(
+            "spans_main.conf",
+            &format!("Host main\n  Include {}\n  User x\n", included.display()),
+        );
+        let hosts = Parser::new().parse_file(&main).unwrap();
+        std::fs::remove_file(&included).ok();
+        std::fs::remove_file(&main).ok();
+
+        assert_eq!(hosts.len(), 2);
+        let main_span = hosts[0].source().unwrap();
+        assert_eq!(
+            (main_span.file.clone(), main_span.start, main_span.end),
+            (main, 1, 3)
+        );
+        let inc_span = hosts[1].source().unwrap();
+        assert_eq!(
+            (inc_span.file.clone(), inc_span.start, inc_span.end),
+            (included, 1, 2)
+        );
+    }
+
+    #[test]
+    fn test_parse_from_reader_has_no_source() {
+        let hosts = Parser::new()
+            .parse(&mut "Host a\n  Port 1\n".as_bytes())
+            .unwrap();
+        assert!(hosts[0].source().is_none());
+    }
 
     #[test]
     fn test_basic_host_parsing() {

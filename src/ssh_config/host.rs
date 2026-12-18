@@ -1,14 +1,25 @@
 use regex::Regex;
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use super::EntryType;
 
 pub(crate) type Entry = (EntryType, String);
 
+/// Where a `Host` block is written: the file and its first and last
+/// non-empty lines, 1-based and inclusive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub file: PathBuf,
+    pub start: usize,
+    pub end: usize,
+}
+
 #[derive(Debug, Clone)]
 pub struct Host {
     patterns: Vec<String>,
     entries: HashMap<EntryType, String>,
+    source: Option<SourceSpan>,
 }
 
 impl Host {
@@ -17,7 +28,22 @@ impl Host {
         Host {
             patterns,
             entries: HashMap::new(),
+            source: None,
         }
+    }
+
+    /// The block this host was parsed from, if it came from a single block of a file.
+    #[must_use]
+    pub fn source(&self) -> Option<&SourceSpan> {
+        self.source.as_ref()
+    }
+
+    pub(crate) fn set_source(&mut self, source: Option<SourceSpan>) {
+        self.source = source;
+    }
+
+    pub(crate) fn source_mut(&mut self) -> Option<&mut SourceSpan> {
+        self.source.as_mut()
     }
 
     pub fn update(&mut self, entry: Entry) {
@@ -148,6 +174,12 @@ impl HostVecExt for Vec<Host> {
 
                 if current_host.hostname_depends_on_pattern() {
                     continue;
+                }
+
+                // Hosts merged from different blocks no longer map to one
+                // place in a file.
+                if target_host.source != current_host.source {
+                    target_host.source = None;
                 }
 
                 target_host.extend_patterns(current_host);
