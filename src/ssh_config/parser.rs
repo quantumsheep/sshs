@@ -241,7 +241,7 @@ impl Parser {
 
 /// Strips a trailing comment, keeping any `#` inside double quotes,
 /// matching OpenSSH's tokenizer.
-fn strip_comment(line: &str) -> &str {
+pub(crate) fn strip_comment(line: &str) -> &str {
     let mut in_double_quotes = false;
 
     for (i, c) in line.char_indices() {
@@ -255,7 +255,7 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-fn parse_line(line: &str) -> Result<Entry, ParseError> {
+pub(crate) fn parse_line(line: &str) -> Result<Entry, ParseError> {
     let (mut key, mut value) = line
         .trim()
         .split_once([' ', '\t', '='])
@@ -287,7 +287,7 @@ fn parse_line(line: &str) -> Result<Entry, ParseError> {
     Ok((entry_type, value.to_string()))
 }
 
-fn parse_patterns(entry_value: &str) -> Vec<String> {
+pub(crate) fn parse_patterns(entry_value: &str) -> Vec<String> {
     let mut patterns = Vec::new();
 
     let mut pattern = String::new();
