@@ -5,6 +5,7 @@ use crossterm::{
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
 };
+use itertools::Itertools;
 #[allow(clippy::wildcard_imports)]
 use ratatui::{prelude::*, widgets::*};
 use std::{
@@ -22,11 +23,15 @@ use unicode_width::UnicodeWidthStr;
 use crate::{
     searchable::Searchable,
     ssh,
-    ssh_config::writer::{self, HostFields},
+    ssh_config::{
+        writer::{self, HostFields},
+        SourceSpan,
+    },
 };
 
 // Short enough to fit an 80-column terminal.
-const INFO_TEXT: &str = "(Esc) quit | (↑↓) move | (enter) select | (^t) add | (^r) reload";
+const INFO_TEXT: &str =
+    "(Esc) quit | (↑↓) move | (enter) select | (^t) add | (^o) edit | (^r) reload";
 
 const FORM_INFO_TEXT: &str =
     "(Esc) cancel | (Tab/↓) next field | (Shift+Tab/↑) previous field | (enter) save";
@@ -80,13 +85,31 @@ pub struct App {
     status: Option<String>,
 }
 
-/// The popup to add a host.
+/// The popup to add or edit a host.
 struct HostForm {
+    kind: FormKind,
     inputs: [Input; FORM_FIELDS.len()],
+    /// Shown in place of an empty field, when it differs from the default
+    /// hint: what the host gets from other blocks.
+    hints: [Option<String>; FORM_FIELDS.len()],
     focus: usize,
     /// The file the host is written to, or why there is none.
     target: Result<PathBuf, String>,
     error: Option<String>,
+}
+
+enum FormKind {
+    Add,
+    Edit {
+        span: SourceSpan,
+        /// The block's text when the form opened, to refuse saving over
+        /// changes made to it since.
+        block_text: String,
+        /// The names the block had, which stay allowed as they are.
+        original_patterns: Vec<String>,
+        /// The row that was edited, selected again after saving.
+        selected_name: String,
+    },
 }
 
 #[derive(PartialEq)]
@@ -283,6 +306,10 @@ impl App {
                 self.open_add_form();
                 AppKeyAction::Ok
             }
+            Char('o') => {
+                self.open_edit_form();
+                AppKeyAction::Ok
+            }
             _ => AppKeyAction::Continue,
         }
     }
@@ -299,9 +326,75 @@ impl App {
         }
 
         self.form = Some(HostForm {
+            kind: FormKind::Add,
             inputs,
+            hints: Default::default(),
             focus: FIELD_HOST,
             target: write_target(&self.config),
+            error: None,
+        });
+    }
+
+    /// Opens the form on the `Host` block of the selected row. The form shows
+    /// the block's own settings: the row also shows what it inherits from
+    /// `Host *` and global lines, and saving those would copy them into the
+    /// block.
+    fn open_edit_form(&mut self) {
+        let Some(host) = self
+            .table_state
+            .selected()
+            .filter(|&i| i < self.hosts.len())
+            .map(|i| self.hosts[i].clone())
+        else {
+            return;
+        };
+
+        let Some(span) = host.source.clone() else {
+            self.status = Some(format!(
+                "{} cannot be edited here: it combines several Host blocks",
+                host.name
+            ));
+            return;
+        };
+
+        let block = match writer::read_block(&span) {
+            Ok(block) => block,
+            Err(err) => {
+                self.status = Some(format!("{err:#}"));
+                return;
+            }
+        };
+
+        let fields = &block.fields;
+        let mut inputs: [Input; FORM_FIELDS.len()] = Default::default();
+        inputs[FIELD_HOST] = Input::new(fields.patterns.first().cloned().unwrap_or_default());
+        inputs[FIELD_ALIASES] = Input::new(fields.patterns.iter().skip(1).join(", "));
+        inputs[FIELD_HOSTNAME] = Input::new(fields.hostname.clone().unwrap_or_default());
+        inputs[FIELD_USER] = Input::new(fields.user.clone().unwrap_or_default());
+        inputs[FIELD_PORT] = Input::new(fields.port.clone().unwrap_or_default());
+
+        let inherited = |own: &Option<String>, shown: &Option<String>| match (own, shown) {
+            (None, Some(shown)) => Some(format!("{shown} (from other blocks)")),
+            _ => None,
+        };
+        let mut hints: [Option<String>; FORM_FIELDS.len()] = Default::default();
+        hints[FIELD_USER] = inherited(&fields.user, &host.user);
+        hints[FIELD_PORT] = inherited(&fields.port, &host.port);
+        if fields.hostname.is_none() && host.destination != host.name {
+            hints[FIELD_HOSTNAME] = inherited(&None, &Some(host.destination.clone()));
+        }
+
+        self.form = Some(HostForm {
+            kind: FormKind::Edit {
+                original_patterns: block.fields.patterns.clone(),
+                block_text: block.text,
+                selected_name: host.name.clone(),
+                span: span.clone(),
+            },
+            inputs,
+            hints,
+            focus: FIELD_HOST,
+            target: Ok(span.file),
             error: None,
         });
     }
@@ -345,19 +438,37 @@ impl App {
             .target
             .clone()
             .map_err(anyhow::Error::msg)
-            .and_then(|target| {
-                self.check_new_host(&fields)?;
-                writer::append_host(&target, &fields)?;
-                Ok(target)
+            .and_then(|target| match &form.kind {
+                FormKind::Add => {
+                    self.check_host(&fields, &[])?;
+                    writer::append_host(&target, &fields)?;
+                    let name = fields.patterns[0].clone();
+                    Ok((format!("Added {name} to {}", target.display()), name))
+                }
+                FormKind::Edit {
+                    span,
+                    block_text,
+                    original_patterns,
+                    selected_name,
+                } => {
+                    self.check_host(&fields, original_patterns)?;
+                    writer::replace_host(span, block_text, &fields)?;
+                    // Keep the edited row selected, unless it was renamed.
+                    let name = if fields.patterns.contains(selected_name) {
+                        selected_name.clone()
+                    } else {
+                        fields.patterns[0].clone()
+                    };
+                    Ok((format!("Updated {name} in {}", target.display()), name))
+                }
             });
 
         match result {
-            Ok(target) => {
-                let name = &fields.patterns[0];
+            Ok((status, name)) => {
                 self.form = None;
                 self.reload_hosts();
-                self.select_host(name);
-                self.status = Some(format!("Added {name} to {}", target.display()));
+                self.select_host(&name);
+                self.status = Some(status);
             }
             Err(err) => {
                 if let Some(form) = &mut self.form {
@@ -369,7 +480,9 @@ impl App {
 
     /// Checks what the writer cannot know: that the names are usable on the
     /// command line and not already taken, and that the port is a port.
-    fn check_new_host(&self, fields: &HostFields) -> Result<()> {
+    /// Names in `original_patterns`, those the edited block already has, are
+    /// kept as they are even when a new name could not be written that way.
+    fn check_host(&self, fields: &HostFields, original_patterns: &[String]) -> Result<()> {
         if fields.patterns.is_empty() {
             anyhow::bail!("Host is required");
         }
@@ -377,6 +490,9 @@ impl App {
         for (i, pattern) in fields.patterns.iter().enumerate() {
             if fields.patterns[..i].contains(pattern) {
                 anyhow::bail!("{pattern} is listed twice");
+            }
+            if original_patterns.contains(pattern) {
+                continue;
             }
             if pattern.contains(char::is_whitespace) {
                 anyhow::bail!("{pattern:?} cannot contain spaces");
@@ -752,8 +868,12 @@ fn render_form(f: &mut Frame, app: &App, area: Rect) {
         height: min(height, area.height),
     };
 
+    let title = match form.kind {
+        FormKind::Add => " New host ",
+        FormKind::Edit { .. } => " Edit host ",
+    };
     let block = Block::default()
-        .title(" New host ")
+        .title(title)
         .borders(Borders::ALL)
         .border_style(Style::new().fg(app.palette.c400))
         .border_type(BorderType::Rounded)
@@ -772,6 +892,7 @@ fn render_form(f: &mut Frame, app: &App, area: Rect) {
     .split(inner);
 
     for (i, ((label, placeholder), input)) in FORM_FIELDS.iter().zip(&form.inputs).enumerate() {
+        let placeholder = form.hints[i].as_deref().unwrap_or(placeholder);
         let [label_area, value_area] =
             Layout::horizontal([Constraint::Length(LABEL_WIDTH), Constraint::Min(1)])
                 .areas(rows[i]);
@@ -789,7 +910,7 @@ fn render_form(f: &mut Frame, app: &App, area: Rect) {
         let scroll = input.visual_scroll(width);
         if input.value().is_empty() {
             f.render_widget(
-                Paragraph::new(*placeholder).style(Style::new().add_modifier(Modifier::DIM)),
+                Paragraph::new(placeholder).style(Style::new().add_modifier(Modifier::DIM)),
                 value_area,
             );
         } else {
@@ -1166,6 +1287,195 @@ mod tests {
         assert!(action == AppKeyAction::Ok);
         assert!(app.form.is_none());
         assert_eq!(file.content(), "Host existing\n");
+    }
+
+    fn select(app: &mut App, name: &str) {
+        let i = app.hosts.iter().position(|h| h.name == name).unwrap();
+        app.table_state.select(Some(i));
+    }
+
+    fn open_edit_with_ctrl_o(app: &mut App) {
+        let ctrl_o = KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.on_key_press_ctrl(ctrl_o) == AppKeyAction::Ok);
+    }
+
+    fn form_values(app: &App) -> Vec<&str> {
+        app.form
+            .as_ref()
+            .unwrap()
+            .inputs
+            .iter()
+            .map(Input::value)
+            .collect()
+    }
+
+    fn clear_field(app: &mut App) {
+        app.on_form_key_press(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+    }
+
+    #[test]
+    fn test_edit_host_with_keyboard() {
+        let file = TempConfig::new(
+            "edit.conf",
+            concat!(
+                "Host *\n  User root\n\n",
+                "# web servers\n",
+                "Host web w # main\n",
+                "  HostName 10.0.0.5\n",
+                "  ForwardAgent yes\n",
+                "\n",
+                "Host db\n  Port 5432\n",
+            ),
+        );
+        let mut app = file.app();
+
+        select(&mut app, "web");
+        open_edit_with_ctrl_o(&mut app);
+
+        // The block's own settings, not the User inherited from `Host *`.
+        assert_eq!(form_values(&app), ["web", "w", "10.0.0.5", "", ""]);
+        let form = app.form.as_ref().unwrap();
+        assert_eq!(
+            form.hints[FIELD_USER].as_deref(),
+            Some("root (from other blocks)")
+        );
+
+        press(&mut app, KeyCode::Tab);
+        clear_field(&mut app);
+        type_in_form(&mut app, "w, www");
+        press(&mut app, KeyCode::Tab);
+        clear_field(&mut app);
+        type_in_form(&mut app, "10.0.0.6");
+        press(&mut app, KeyCode::Tab);
+        type_in_form(&mut app, "deploy");
+        press(&mut app, KeyCode::Enter);
+
+        assert!(
+            app.form.is_none(),
+            "{:?}",
+            app.form.as_ref().map(|f| &f.error)
+        );
+        assert_eq!(
+            file.content(),
+            concat!(
+                "Host *\n  User root\n\n",
+                "# web servers\n",
+                "Host web w www # main\n",
+                "  HostName 10.0.0.6\n",
+                "  ForwardAgent yes\n",
+                "  User deploy\n",
+                "\n",
+                "Host db\n  Port 5432\n",
+            )
+        );
+
+        let selected = &app.hosts[app.table_state.selected().unwrap()];
+        assert_eq!(selected.name, "web");
+        assert_eq!(selected.user.as_deref(), Some("deploy"));
+        assert!(app
+            .status
+            .as_deref()
+            .unwrap()
+            .starts_with("Updated web in "));
+    }
+
+    #[test]
+    fn test_edit_keeps_existing_names_and_selects_renamed_host() {
+        let file = TempConfig::new("rename.conf", "Host \"my lab\" lab2\n  HostName 10.0.0.1\n");
+        let mut app = file.app();
+
+        select(&mut app, "my lab");
+        open_edit_with_ctrl_o(&mut app);
+        assert_eq!(form_values(&app), ["my lab", "lab2", "10.0.0.1", "", ""]);
+
+        // "my lab" could not be added today, but it is already there.
+        press(&mut app, KeyCode::Tab);
+        type_in_form(&mut app, ", lab3");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.form.is_none(),
+            "{:?}",
+            app.form.as_ref().map(|f| &f.error)
+        );
+        assert_eq!(
+            file.content(),
+            "Host \"my lab\" lab2 lab3\n  HostName 10.0.0.1\n"
+        );
+
+        // Renaming the host selects it under its new name.
+        open_edit_with_ctrl_o(&mut app);
+        clear_field(&mut app);
+        type_in_form(&mut app, "lab");
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            app.form.is_none(),
+            "{:?}",
+            app.form.as_ref().map(|f| &f.error)
+        );
+        assert_eq!(file.content(), "Host lab lab2 lab3\n  HostName 10.0.0.1\n");
+        assert_eq!(app.hosts[app.table_state.selected().unwrap()].name, "lab");
+    }
+
+    #[test]
+    fn test_edit_rejects_names_of_other_hosts_and_new_bad_names() {
+        let original = "Host a\n  HostName 1.1.1.1\nHost b\n  HostName 2.2.2.2\n";
+        let file = TempConfig::new("edit_invalid.conf", original);
+
+        for (aliases, expected) in [
+            ("b", "already exists"),
+            ("x y", "cannot contain spaces"),
+            ("x*", "cannot contain"),
+            ("a", "listed twice"),
+        ] {
+            let mut app = file.app();
+            select(&mut app, "a");
+            open_edit_with_ctrl_o(&mut app);
+            press(&mut app, KeyCode::Tab);
+            type_in_form(&mut app, aliases);
+            press(&mut app, KeyCode::Enter);
+
+            let error = app
+                .form
+                .as_ref()
+                .and_then(|f| f.error.clone())
+                .unwrap_or_default();
+            assert!(error.contains(expected), "{aliases:?}: got {error:?}");
+        }
+
+        assert_eq!(file.content(), original);
+    }
+
+    #[test]
+    fn test_edit_refuses_when_file_changed_since_loading() {
+        let file = TempConfig::new("edit_stale.conf", "Host a\n  User x\n");
+        let mut app = file.app();
+
+        select(&mut app, "a");
+        open_edit_with_ctrl_o(&mut app);
+        std::fs::write(&file.0, "Host a\n  User changed\n").unwrap();
+
+        press(&mut app, KeyCode::Tab);
+        type_in_form(&mut app, "b");
+        press(&mut app, KeyCode::Enter);
+
+        let error = app.form.as_ref().unwrap().error.clone().unwrap();
+        assert!(error.contains("ctrl+r"), "{error}");
+        assert_eq!(file.content(), "Host a\n  User changed\n");
+    }
+
+    #[test]
+    fn test_edit_of_merged_row_explains_instead_of_opening() {
+        let file = TempConfig::new(
+            "edit_merged.conf",
+            "Host a\n  HostName h\nHost b\n  HostName h\n",
+        );
+        let mut app = file.app();
+
+        select(&mut app, "a");
+        open_edit_with_ctrl_o(&mut app);
+
+        assert!(app.form.is_none());
+        assert!(app.status.as_deref().unwrap().contains("cannot be edited"));
     }
 
     #[test]
