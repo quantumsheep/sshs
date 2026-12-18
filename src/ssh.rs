@@ -16,6 +16,9 @@ pub struct Host {
     pub destination: String,
     pub port: Option<String>,
     pub proxy_command: Option<String>,
+    /// The `Host` block this entry was read from, when it maps to exactly one.
+    #[serde(skip)]
+    pub source: Option<ssh_config::SourceSpan>,
 }
 
 impl SearchableItem for Host {
@@ -126,6 +129,7 @@ pub fn parse_config(raw_path: &String) -> Result<Vec<Host>, ParseConfigError> {
                 user: host.get(&ssh_config::EntryType::User),
                 port: host.get(&ssh_config::EntryType::Port),
                 proxy_command: host.get(&ssh_config::EntryType::ProxyCommand),
+                source: host.source().cloned(),
                 name,
                 destination,
             }
@@ -149,6 +153,30 @@ mod tests {
 
     fn load(config: &str) -> Vec<Host> {
         parse_config(&testdata(config)).expect("failed to parse config")
+    }
+
+    #[test]
+    fn test_source_kept_for_single_block_and_dropped_for_merged_blocks() {
+        let path = std::env::temp_dir().join(format!("sshs_{}_merge.conf", std::process::id()));
+        std::fs::write(
+            &path,
+            "Host a\n  HostName h\n  User x\nHost b\n  HostName h\n  User x\nHost c d\n  User y\n",
+        )
+        .unwrap();
+        let hosts = parse_config(&path.to_string_lossy().into_owned()).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        let a = hosts.iter().find(|h| h.name == "a").unwrap();
+        assert_eq!(a.aliases, "b");
+        assert!(a.source.is_none(), "a and b come from two blocks");
+
+        // Without a HostName, `Host c d` is listed as two rows that both
+        // point at the same block.
+        let c = hosts.iter().find(|h| h.name == "c").unwrap();
+        let d = hosts.iter().find(|h| h.name == "d").unwrap();
+        let span = c.source.as_ref().unwrap();
+        assert_eq!((span.start, span.end), (7, 8));
+        assert_eq!(c.source, d.source);
     }
 
     #[test]
