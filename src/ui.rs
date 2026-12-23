@@ -11,6 +11,7 @@ use std::{
     cell::RefCell,
     cmp::{max, min},
     io,
+    path::PathBuf,
     rc::Rc,
 };
 use style::palette::tailwind;
@@ -18,10 +19,14 @@ use tui_input::backend::crossterm::EventHandler;
 use tui_input::Input;
 use unicode_width::UnicodeWidthStr;
 
-use crate::{searchable::Searchable, ssh};
+use crate::{
+    editor::{self, EditorCommand},
+    searchable::Searchable,
+    ssh,
+};
 
 const INFO_TEXT: &str =
-    "(Esc) quit | (↑) move up | (↓) move down | (enter) select | (ctrl+r) reload";
+    "(Esc) quit | (↑) move up | (↓) move down | (enter) select | (ctrl+r) reload | (ctrl+e) edit config";
 
 #[derive(Clone)]
 #[allow(clippy::struct_excessive_bools)]
@@ -150,7 +155,7 @@ impl App {
         let is_ctrl_pressed = key.modifiers.contains(KeyModifiers::CONTROL);
 
         if is_ctrl_pressed {
-            let action = self.on_key_press_ctrl(key);
+            let action = self.on_key_press_ctrl(terminal, key)?;
             if action != AppKeyAction::Continue {
                 return Ok(action);
             }
@@ -211,26 +216,36 @@ impl App {
         Ok(AppKeyAction::Ok)
     }
 
-    fn on_key_press_ctrl(&mut self, key: KeyEvent) -> AppKeyAction {
+    fn on_key_press_ctrl<B>(
+        &mut self,
+        terminal: &Rc<RefCell<Terminal<B>>>,
+        key: KeyEvent,
+    ) -> Result<AppKeyAction>
+    where
+        B: Backend + std::io::Write,
+        <B as Backend>::Error: Send + Sync + 'static,
+    {
         #[allow(clippy::enum_glob_use)]
         use KeyCode::*;
 
         match key.code {
-            Char('c') => AppKeyAction::Stop,
-            Char('j' | 'n') => {
-                self.next();
-                AppKeyAction::Ok
+            Char('c') => return Ok(AppKeyAction::Stop),
+            Char('j' | 'n') => self.next(),
+            Char('k' | 'p') => self.previous(),
+            Char('r') => self.reload_hosts(),
+            Char('e') => {
+                let editor = editor::from_env()?;
+
+                restore_terminal(terminal).expect("Failed to restore terminal");
+
+                self.edit_config(&editor)?;
+
+                setup_terminal(terminal).expect("Failed to setup terminal");
             }
-            Char('k' | 'p') => {
-                self.previous();
-                AppKeyAction::Ok
-            }
-            Char('r') => {
-                self.reload_hosts();
-                AppKeyAction::Ok
-            }
-            _ => AppKeyAction::Continue,
+            _ => return Ok(AppKeyAction::Continue),
         }
+
+        Ok(AppKeyAction::Ok)
     }
 
     /// Updates the search input from a terminal event, re-filters the host
@@ -266,6 +281,21 @@ impl App {
             self.table_state.select(Some(0));
             self.calculate_table_columns_constraints();
         }
+    }
+
+    /// Opens the configuration file in `editor`, waits for it to exit, then
+    /// reloads the hosts whatever the exit status.
+    fn edit_config(&mut self, editor: &EditorCommand) -> Result<()> {
+        let Some(path) = config_path_to_edit(&self.config.config_paths) else {
+            anyhow::bail!(
+                "No SSH configuration file to edit.\nCreate one, or pass a different path with -c/--config."
+            );
+        };
+
+        editor.edit(&path)?;
+        self.reload_hosts();
+
+        Ok(())
     }
 
     fn next(&mut self) {
@@ -379,6 +409,16 @@ impl App {
 
         self.table_columns_constraints = new_constraints;
     }
+}
+
+/// Picks the last existing file: by default the user's own configuration,
+/// which is listed after the system-wide one.
+fn config_path_to_edit(config_paths: &[String]) -> Option<PathBuf> {
+    config_paths
+        .iter()
+        .rev()
+        .map(|path| PathBuf::from(shellexpand::tilde(path).as_ref()))
+        .find(|path| path.exists())
 }
 
 fn load_hosts(config: &AppConfig) -> Result<Vec<ssh::Host>> {
@@ -580,6 +620,7 @@ fn render_footer(f: &mut Frame, app: &mut App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::TempDir;
 
     fn test_config() -> AppConfig {
         AppConfig {
@@ -624,6 +665,80 @@ mod tests {
 
         assert_eq!(app.hosts.len(), 2);
         assert_eq!(app.table_state.selected(), Some(0));
+    }
+
+    #[test]
+    fn test_config_path_to_edit_is_the_last_existing_one() {
+        let dir = TempDir::new("config_path_to_edit");
+        let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        std::fs::write(path("system"), "").unwrap();
+        std::fs::write(path("user"), "").unwrap();
+
+        assert_eq!(
+            config_path_to_edit(&[path("system"), path("user")]),
+            Some(path("user").into())
+        );
+        assert_eq!(
+            config_path_to_edit(&[path("system"), path("missing")]),
+            Some(path("system").into())
+        );
+        assert_eq!(config_path_to_edit(&[path("missing")]), None);
+    }
+
+    /// Writes an editor that appends a host to the file it is given, then
+    /// exits with a failure status.
+    fn fake_editor(dir: &TempDir) -> EditorCommand {
+        #[cfg(windows)]
+        let (name, content) = (
+            "fake editor.cmd",
+            concat!(
+                "@echo off\r\n",
+                ">>\"%~1\" echo Host added\r\n",
+                ">>\"%~1\" echo   Hostname added.example.com\r\n",
+                "exit /b 1\r\n",
+            ),
+        );
+        #[cfg(not(windows))]
+        let (name, content) = (
+            "fake editor.sh",
+            concat!(
+                "#!/bin/sh\n",
+                "echo 'Host added' >> \"$1\"\n",
+                "echo '  Hostname added.example.com' >> \"$1\"\n",
+                "exit 1\n",
+            ),
+        );
+
+        let script = dir.path().join(name);
+        std::fs::write(&script, content).unwrap();
+
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        EditorCommand {
+            program: script.to_string_lossy().into_owned(),
+            args: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn test_edit_config_reloads_hosts_after_the_editor_exits() {
+        let dir = TempDir::new("edit_config");
+        let config_path = dir.path().join("ssh config");
+        std::fs::write(&config_path, "Host first\n  Hostname first.example.com\n").unwrap();
+
+        let mut config = test_config();
+        config.config_paths = vec![config_path.to_string_lossy().into_owned()];
+        let mut app = App::new(&config).unwrap();
+        assert_eq!(app.hosts.len(), 1);
+
+        app.edit_config(&fake_editor(&dir)).unwrap();
+
+        assert_eq!(app.hosts.len(), 2);
+        assert!(app.hosts.iter().any(|host| host.name == "added"));
     }
 
     #[test]
