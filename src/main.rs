@@ -1,3 +1,4 @@
+pub mod editor;
 pub mod searchable;
 pub mod ssh;
 pub mod ssh_config;
