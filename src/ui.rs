@@ -234,7 +234,7 @@ impl App {
             Char('k' | 'p') => self.previous(),
             Char('r') => self.reload_hosts(),
             Char('e') => {
-                let editor = editor::from_env()?;
+                let editor = editor::choices_from_env()?.swap_remove(0).command;
 
                 restore_terminal(terminal).expect("Failed to restore terminal");
 
