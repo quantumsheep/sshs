@@ -107,6 +107,14 @@ pub trait HostVecExt {
     #[must_use]
     fn merge_same_hosts(&self) -> Self;
 
+    /// Merges the blocks naming the same host into its first occurrence.
+    ///
+    /// The first value found for an entry wins, like in OpenSSH. Wildcard and
+    /// negated patterns are left untouched for [`HostVecExt::apply_patterns`],
+    /// which should be called after this.
+    #[must_use]
+    fn merge_same_names(&self) -> Self;
+
     /// Spreads the hosts with multiple patterns into multiple hosts with one pattern.
     #[must_use]
     fn spread(&self) -> Self;
@@ -154,6 +162,30 @@ impl HostVecExt for Vec<Host> {
                 target_host.extend_entries(current_host);
                 hosts.remove(i);
                 break;
+            }
+        }
+
+        hosts
+    }
+
+    fn merge_same_names(&self) -> Self {
+        let mut hosts: Vec<Host> = Vec::new();
+        let mut index_by_name: HashMap<String, usize> = HashMap::new();
+
+        for host in self.spread() {
+            let name = match host.patterns.first() {
+                Some(name) if host.matching_pattern_regexes().is_empty() => name.clone(),
+                _ => {
+                    hosts.push(host);
+                    continue;
+                }
+            };
+
+            if let Some(&index) = index_by_name.get(&name) {
+                hosts[index].extend_if_not_contained(&host);
+            } else {
+                index_by_name.insert(name, hosts.len());
+                hosts.push(host);
             }
         }
 
@@ -274,6 +306,60 @@ mod tests {
         assert_eq!(hosts[1].entries[&EntryType::Hostname], "example.com");
         assert_eq!(hosts[1].entries[&EntryType::User], "hello");
         assert_eq!(hosts[1].entries[&EntryType::Port], "22");
+    }
+
+    fn host(patterns: &[&str], entries: &[(EntryType, &str)]) -> Host {
+        let mut host = Host::new(patterns.iter().map(ToString::to_string).collect());
+        for (key, value) in entries {
+            host.update((key.clone(), (*value).to_string()));
+        }
+        host
+    }
+
+    #[test]
+    fn test_merge_same_names_first_value_wins_and_keeps_order() {
+        let hosts = vec![
+            host(&["b", "a"], &[(EntryType::User, "first")]),
+            host(&["c"], &[]),
+            host(
+                &["a"],
+                &[(EntryType::User, "second"), (EntryType::Port, "2222")],
+            ),
+        ]
+        .merge_same_names();
+
+        let names: Vec<_> = hosts.iter().map(|h| h.patterns.join(" ")).collect();
+        assert_eq!(names, vec!["b", "a", "c"]);
+        assert_eq!(hosts[0].get(&EntryType::Port), None);
+        assert_eq!(hosts[1].get(&EntryType::User).unwrap(), "first");
+        assert_eq!(hosts[1].get(&EntryType::Port).unwrap(), "2222");
+    }
+
+    #[test]
+    fn test_merge_same_names_leaves_wildcard_and_negated_patterns() {
+        let hosts = vec![
+            host(&["*"], &[(EntryType::User, "one")]),
+            host(&["*"], &[(EntryType::Port, "22")]),
+            host(&["!a"], &[(EntryType::User, "two")]),
+            host(&["!a"], &[(EntryType::Port, "22")]),
+        ]
+        .merge_same_names();
+
+        assert_eq!(hosts.len(), 4);
+    }
+
+    #[test]
+    fn test_merge_same_names_lets_later_named_block_beat_wildcard() {
+        let hosts = vec![
+            host(&["a"], &[(EntryType::Hostname, "a.example.com")]),
+            host(&["a"], &[(EntryType::User, "named")]),
+            host(&["*"], &[(EntryType::User, "fallback")]),
+        ]
+        .merge_same_names()
+        .apply_patterns();
+
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].get(&EntryType::User).unwrap(), "named");
     }
 
     #[test]

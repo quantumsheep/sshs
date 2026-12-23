@@ -110,6 +110,7 @@ pub fn parse_config(raw_path: &String) -> Result<Vec<Host>, ParseConfigError> {
 
     let hosts = ssh_config::Parser::new()
         .parse_file(path)?
+        .merge_same_names()
         .apply_patterns()
         .apply_name_to_empty_hostname()
         .merge_same_hosts()
@@ -225,6 +226,44 @@ mod tests {
                 .render_command_template(r#"ssh "{{{destination}}}""#)
                 .unwrap(),
             r#"ssh "server1.example.com""#
+        );
+    }
+
+    fn rows(hosts: &[Host]) -> Vec<(&str, &str, Option<&str>, &str)> {
+        hosts
+            .iter()
+            .map(|host| {
+                (
+                    host.name.as_str(),
+                    host.aliases.as_str(),
+                    host.user.as_deref(),
+                    host.destination.as_str(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_shared_block_does_not_duplicate_hosts() {
+        assert_eq!(
+            rows(&load("shared_block.conf")),
+            vec![
+                ("win11", "", Some("parallels"), "1.1.1.1"),
+                ("ubuntu", "", Some("parallels"), "1.1.1.2"),
+                ("popos", "", Some("parallels"), "1.1.1.3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_shared_block_keeps_aliases_and_distinct_destinations() {
+        assert_eq!(
+            rows(&load("shared_block_aliases.conf")),
+            vec![
+                ("alpha", "", Some("shared"), "alpha.example.com"),
+                ("alpha.local", "", Some("shared"), "192.0.2.10"),
+                ("beta", "beta.local", Some("beta"), "192.0.2.20"),
+            ]
         );
     }
 
